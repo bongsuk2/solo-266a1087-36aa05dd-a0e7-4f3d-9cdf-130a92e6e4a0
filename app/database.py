@@ -3,8 +3,10 @@
 账表
 ----
 batches          批登记（入账后固定，不提供修改/删除）
-refund_orders    退单主表（active / revoked 两态）
+refund_orders    退单主表（active / revoked 两态；ledger_entry_id 指向本单冲减流水）
 refund_segments  退单号段（只存首尾，不逐张展开；撤销后行保留，active 标记随单）
+refund_sources   退单来源归属：每个子号段是首次退款还是重退，重退指向冲回流水
+released_ranges  当前可重退的号段状态：记录每段最后一次释放它的冲回流水
 ledger_entries   账目明细：入账(+实收)、退票冲减(-)、撤销冲回(+)，带逐单余额
 
 并发
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS refund_orders (
     refund_no   TEXT NOT NULL,
     status      TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
     amount      INTEGER NOT NULL,               -- 按原分摊金额计算的冲减额（分）
+    ledger_entry_id INTEGER,                    -- 本单冲减流水（ledger_entries.id）
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     revoked_at  TEXT,
     UNIQUE(batch_no, refund_no)
@@ -65,6 +68,41 @@ CREATE INDEX IF NOT EXISTS idx_seg_batch_end
     ON refund_segments(batch_no, last_ticket);
 
 CREATE INDEX IF NOT EXISTS idx_orders_batch ON refund_orders(batch_no);
+
+-- 退单来源归属：每个退单按来源切分后的号段快照（只增不改，供审计回放）
+CREATE TABLE IF NOT EXISTS refund_sources (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no          TEXT NOT NULL REFERENCES batches(batch_no),
+    order_id          INTEGER NOT NULL REFERENCES refund_orders(id),
+    refund_no         TEXT NOT NULL,
+    first_ticket      INTEGER NOT NULL,
+    last_ticket       INTEGER NOT NULL,
+    source            TEXT NOT NULL CHECK (source IN ('first_refund', 're_refund')),
+    reversal_entry_id INTEGER REFERENCES ledger_entries(id),  -- 重退段：最近释放流水
+    revoked_refund_no TEXT                                    -- 重退段：被撤销的退单号
+);
+
+CREATE INDEX IF NOT EXISTS idx_sources_order
+    ON refund_sources(order_id, first_ticket);
+
+-- 当前可重退号段状态：只有仍可被后续退单“消费”的释放记录，行间互不重叠，
+-- 同来源相邻段合并。新释放覆盖旧释放，故历史撤销记录不会在此累积。
+CREATE TABLE IF NOT EXISTS released_ranges (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no          TEXT NOT NULL,
+    first_ticket      INTEGER NOT NULL,
+    last_ticket       INTEGER NOT NULL,
+    reversal_entry_id INTEGER NOT NULL,          -- 释放这些票号的冲回流水
+    revoked_refund_no TEXT NOT NULL              -- 被撤销的退单号
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_released_batch_start
+    ON released_ranges(batch_no, first_ticket);
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS ledger_entries (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,13 +134,19 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | None = None) -> None:
-    """幂等建库建表（可重复调用）。"""
+    """幂等建库建表（可重复调用），并升级旧库。"""
     path = db_path or DB_PATH
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     conn = _connect(path)
     try:
         conn.executescript(SCHEMA)
+        # 旧库补列 + 来源回填（同一写事务，失败整体回滚）。延迟导入避免循环。
+        from . import sources
+
+        with write_tx(conn):
+            sources.ensure_schema(conn)
+            sources.migrate(conn)
     finally:
         conn.close()
 

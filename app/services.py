@@ -8,6 +8,8 @@
    回滚，原账保留。
 3. 重送幂等：同批号 + 同退单号 + 同号段直接回放原单，不产生新账目行。
 4. 撤销按建单时固化的原金额冲回，释放原号段（status -> revoked）。
+5. 来源归属在入账瞬间确定并写入只增不改的 ``refund_sources``；撤销与后续重退
+   都不会改写旧单的来源。重退段指向本单入账前最后一次释放这些票号的冲回流水。
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ import sqlite3
 
 from fastapi import HTTPException, status
 
-from . import allocation
+from . import allocation, sources
 from .database import get_conn, write_tx
 from .schemas import (
     BatchCreate,
@@ -27,9 +29,11 @@ from .schemas import (
     LedgerEntryOut,
     RefundCreate,
     RefundOut,
+    RefundSourcesOut,
     ReversalCreate,
     ReversalOut,
     SegmentOut,
+    SourceSegmentOut,
 )
 
 
@@ -174,10 +178,17 @@ def create_refund(payload: RefundCreate) -> RefundOut:
             ]
             total_amount = sum(segment_amounts)
 
-            # 5) 号段状态与账目明细同事务原子生效
+            # 5) 来源归属：读取本单入账前的释放状态（只按键取相交行，不遍历
+            #    历史撤销记录），本单号段随即从可重退状态中消费掉。
+            attributed = sources.attribute_segments(
+                conn, payload.batch_no, normalized
+            )
+
+            # 6) 号段状态、来源快照与账目明细同事务原子生效
             cur = conn.execute(
-                """INSERT INTO refund_orders (batch_no, refund_no, status, amount)
-                   VALUES (?, ?, 'active', ?)""",
+                """INSERT INTO refund_orders
+                   (batch_no, refund_no, status, amount, ledger_entry_id)
+                   VALUES (?, ?, 'active', ?, NULL)""",
                 (payload.batch_no, payload.refund_no, total_amount),
             )
             order_id = cur.lastrowid
@@ -190,7 +201,8 @@ def create_refund(payload: RefundCreate) -> RefundOut:
                     for first_no, last_no in normalized
                 ],
             )
-            _append_ledger(
+            sources.consume_released(conn, payload.batch_no, normalized)
+            ledger_entry_id = _append_ledger(
                 conn,
                 batch_no=payload.batch_no,
                 entry_type="refund",
@@ -200,7 +212,19 @@ def create_refund(payload: RefundCreate) -> RefundOut:
                     "segments": [list(pair) for pair in normalized],
                     "segment_amounts": segment_amounts,
                     "amount": total_amount,
+                    "sources": [seg.as_dict() for seg in attributed],
                 },
+            )
+            conn.execute(
+                "UPDATE refund_orders SET ledger_entry_id = ? WHERE id = ?",
+                (ledger_entry_id, order_id),
+            )
+            sources.insert_sources(
+                conn,
+                batch_no=payload.batch_no,
+                order_id=order_id,
+                refund_no=payload.refund_no,
+                segments=attributed,
             )
             order = conn.execute(
                 "SELECT * FROM refund_orders WHERE id = ?", (order_id,)
@@ -245,7 +269,7 @@ def reverse_refund(payload: ReversalCreate) -> ReversalOut:
                 (order["id"],),
             )
             # 按原金额冲回；原号段随状态释放（重叠查询只认 active）
-            _append_ledger(
+            reversal_entry_id = _append_ledger(
                 conn,
                 batch_no=payload.batch_no,
                 entry_type="reversal",
@@ -257,6 +281,15 @@ def reverse_refund(payload: ReversalCreate) -> ReversalOut:
                         [s["first_ticket"], s["last_ticket"]] for s in segs
                     ],
                 },
+            )
+            # 本次冲回成为这些票号“最后一次释放”的来源；覆盖此前释放记录。
+            # 旧退单的 refund_sources 快照保持不变。
+            sources.release_ranges(
+                conn,
+                payload.batch_no,
+                [(s["first_ticket"], s["last_ticket"]) for s in segs],
+                reversal_entry_id,
+                payload.refund_no,
             )
             refreshed = conn.execute(
                 "SELECT * FROM refund_orders WHERE id = ?", (order["id"],)
@@ -295,6 +328,52 @@ def list_refunds(batch_no: str) -> BatchRefundsOut:
         ).fetchall()
         refunds = [_refund_out(conn, o, idempotent=False) for o in orders]
     return BatchRefundsOut(batch_no=batch_no, refunds=refunds)
+
+
+def refund_sources(batch_no: str, refund_no: str) -> RefundSourcesOut:
+    """按批号和退单号查询来源：本单冲减流水 ID，以及各来源段首尾。
+
+    重退段给出本单入账前最后一次释放这些票号的冲回流水 ID 与被撤销退单号；
+    首次退款段 ``source=first_refund``。数据取自入账时固化的快照，后续撤销、
+    重退都不会改写。
+    """
+    with get_conn() as conn:
+        _get_batch(conn, batch_no)
+        order = conn.execute(
+            "SELECT * FROM refund_orders WHERE batch_no = ? AND refund_no = ?",
+            (batch_no, refund_no),
+        ).fetchone()
+        if order is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND,
+                f"退单不存在: {batch_no}/{refund_no}",
+            )
+        rows = sources.order_sources(conn, order["id"])
+        ledger_entry_id = order["ledger_entry_id"]
+        order_status = order["status"]
+    segments = [
+        SourceSegmentOut(
+            first_ticket=r["first_ticket"],
+            last_ticket=r["last_ticket"],
+            source=r["source"],
+            reversal_entry_id=r["reversal_entry_id"],
+            revoked_refund_no=r["revoked_refund_no"],
+        )
+        for r in rows
+    ]
+    first_segments = [s for s in segments if s.source == sources.FIRST_REFUND]
+    re_segments = [s for s in segments if s.source == sources.RE_REFUND]
+    return RefundSourcesOut(
+        batch_no=batch_no,
+        refund_no=refund_no,
+        status=order_status,
+        ledger_entry_id=ledger_entry_id,
+        first_refund_count=len(first_segments),
+        re_refund_count=len(re_segments),
+        first_refund_segments=first_segments,
+        re_refund_segments=re_segments,
+        segments=segments,
+    )
 
 
 def batch_ledger(batch_no: str) -> BatchLedgerOut:
@@ -385,14 +464,14 @@ def _append_ledger(
     ref_no: str,
     signed_amount: int,
     detail: dict,
-) -> None:
+) -> int:
     row = conn.execute(
         "SELECT balance_after FROM ledger_entries WHERE batch_no = ? "
         "ORDER BY id DESC LIMIT 1",
         (batch_no,),
     ).fetchone()
     prev_balance = row["balance_after"] if row is not None else 0
-    conn.execute(
+    cur = conn.execute(
         """INSERT INTO ledger_entries
            (batch_no, entry_type, ref_no, signed_amount, balance_after, detail_json)
            VALUES (?, ?, ?, ?, ?, ?)""",
@@ -405,6 +484,7 @@ def _append_ledger(
             json.dumps(detail, ensure_ascii=False, separators=(",", ":")),
         ),
     )
+    return cur.lastrowid
 
 
 def _batch_out(row: sqlite3.Row) -> BatchOut:

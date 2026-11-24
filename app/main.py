@@ -8,6 +8,8 @@ POST /api/refunds/reverse        凭退单号撤销，释放原号段并按原�
 GET  /api/batches                批次清单
 GET  /api/batches/{batch_no}     批次详情（含分摊参数）
 GET  /api/batches/{batch_no}/refunds  该批逐单退单（含撤销态）
+GET  /api/batches/{batch_no}/refunds/{refund_no}/sources
+                                 退单来源：本单冲减流水、首次退款/重退段首尾
 GET  /api/batches/{batch_no}/ledger  该批逐单冲减/冲回账目明细
 GET  /healthz                    存活探针
 """
@@ -29,6 +31,7 @@ from .schemas import (
     BatchRefundsOut,
     RefundCreate,
     RefundOut,
+    RefundSourcesOut,
     ReversalCreate,
     ReversalOut,
 )
@@ -89,6 +92,14 @@ def post_reversal(payload: ReversalCreate) -> ReversalOut:
 @app.get("/api/batches/{batch_no}/refunds", response_model=BatchRefundsOut)
 def get_refunds(batch_no: str) -> BatchRefundsOut:
     return services.list_refunds(batch_no)
+
+
+@app.get(
+    "/api/batches/{batch_no}/refunds/{refund_no}/sources",
+    response_model=RefundSourcesOut,
+)
+def get_refund_sources(batch_no: str, refund_no: str) -> RefundSourcesOut:
+    return services.refund_sources(batch_no, refund_no)
 
 
 @app.get("/api/batches/{batch_no}/ledger", response_model=BatchLedgerOut)

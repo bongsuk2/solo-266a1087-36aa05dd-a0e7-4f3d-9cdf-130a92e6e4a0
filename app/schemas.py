@@ -91,3 +91,36 @@ class BatchLedgerOut(BaseModel):
 class BatchRefundsOut(BaseModel):
     batch_no: str
     refunds: list[RefundOut]
+
+
+class SourceSegmentOut(BaseModel):
+    first_ticket: int = Field(description="来源段首号（含）")
+    last_ticket: int = Field(description="来源段尾号（含）")
+    source: str = Field(description="first_refund=首次退款 / re_refund=撤销后重退")
+    reversal_entry_id: int | None = Field(
+        default=None,
+        description="重退段：本单入账前最后一次释放这些票号的冲回流水 ID",
+    )
+    revoked_refund_no: str | None = Field(
+        default=None, description="重退段：被撤销的退单号"
+    )
+
+
+class RefundSourcesOut(BaseModel):
+    batch_no: str
+    refund_no: str
+    status: str
+    ledger_entry_id: int | None = Field(
+        default=None, description="本单冲减流水 ID（ledger_entries.id）"
+    )
+    first_refund_count: int = Field(description="首次退款段数")
+    re_refund_count: int = Field(description="重退段数")
+    first_refund_segments: list[SourceSegmentOut] = Field(
+        description="首次退款段（原退单号段按来源切分，未被任何释放覆盖的部分）"
+    )
+    re_refund_segments: list[SourceSegmentOut] = Field(
+        description="撤销后重退段（每段带最近一次释放流水与被撤销退单号）"
+    )
+    segments: list[SourceSegmentOut] = Field(
+        description="全部来源段，按首号升序；同段内来源切换处切分，首尾连续"
+    )
